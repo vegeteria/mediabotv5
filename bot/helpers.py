@@ -138,10 +138,11 @@ async def _trigger_jellyfin_scan(status_msg=None, step_prefix: str = "[2/3]") ->
     }
 
     initial_start = ""
+    already_running = False
     timeout = aiohttp.ClientTimeout(total=10)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            # 1. Inspect current task execution time
+            # 1. Inspect current task execution state/time
             try:
                 async with session.get(f"{jf_url}/ScheduledTasks", headers=headers) as resp:
                     if resp.status == 200:
@@ -149,24 +150,28 @@ async def _trigger_jellyfin_scan(status_msg=None, step_prefix: str = "[2/3]") ->
                         task = next((t for t in tasks if t.get("Key") == "RefreshLibrary"), None)
                         if task:
                             initial_start = task.get("LastExecutionResult", {}).get("StartTimeUtc", "")
+                            already_running = task.get("State") == "Running"
             except Exception as e:
                 logger.debug(f"Could not fetch initial Jellyfin task state: {e}")
 
-            # 2. Trigger scan
-            url = f"{jf_url}/Library/Refresh"
-            logger.info("Invoking Jellyfin global library refresh...")
-            async with session.post(url, headers=headers) as response:
-                if response.status not in (200, 204):
-                    err = await response.text()
-                    logger.warning(f"Jellyfin /Library/Refresh returned status {response.status}: {err}")
-                    return False, f"HTTP {response.status}"
+            # 2. Trigger scan unless one is already running
+            if already_running:
+                logger.info("Jellyfin media library scan already running; monitoring existing scan...")
+            else:
+                url = f"{jf_url}/Library/Refresh"
+                logger.info("Invoking Jellyfin global library refresh...")
+                async with session.post(url, headers=headers) as response:
+                    if response.status not in (200, 204):
+                        err = await response.text()
+                        logger.warning(f"Jellyfin /Library/Refresh returned status {response.status}: {err}")
+                        return False, f"HTTP {response.status}"
 
             # 3. Poll ScheduledTasks until scan officially finishes
             poll_attempts = 0
-            has_started = False
+            has_started = already_running
             last_edit_time = 0.0
 
-            while poll_attempts < 45: # max ~90 seconds
+            while poll_attempts < 90: # max ~180 seconds
                 await asyncio.sleep(2)
                 poll_attempts += 1
                 try:
@@ -183,10 +188,11 @@ async def _trigger_jellyfin_scan(status_msg=None, step_prefix: str = "[2/3]") ->
                             if state == "Running":
                                 has_started = True
                                 now = time.time()
-                                if status_msg and progress is not None and (now - last_edit_time > 3.0):
+                                if progress is not None and (now - last_edit_time > 3.0):
                                     last_edit_time = now
                                     pct = int(progress)
-                                    await _safe_edit(status_msg, f"⏳ **{step_prefix} Scanning Jellyfin media library...** ({pct}%)")
+                                    if status_msg:
+                                        await _safe_edit(status_msg, f"⏳ **{step_prefix} Scanning Jellyfin media library...** ({pct}%)")
                             elif state == "Idle":
                                 if has_started or cur_start != initial_start or poll_attempts >= 3:
                                     logger.info("Jellyfin media library scan completed successfully.")
@@ -229,15 +235,29 @@ async def _run_tv_auto_merger() -> tuple[bool, str]:
         logger.error(f"Could not execute auto_merger.py: {e}")
         return False, str(e)
 
-async def refresh_jellyfin(telegram_msg=None, target_dir=None, recursive="true", target=None, user_id=None):
-    """Trigger rclone VFS refresh, Jellyfin library scan, and TV Auto-Merger with in-place status tracking.
+_background_scan_tasks: set = set()
+
+
+async def refresh_jellyfin(
+    telegram_msg=None,
+    target_dir=None,
+    recursive="true",
+    target=None,
+    user_id=None,
+    scan: bool = True,
+):
+    """Refresh Rclone VFS cache and trigger/monitor a Jellyfin library scan.
 
     - Target-specific refreshes pass ``target`` (or ``user_id``) and a ``target_dir``.
-    - Manual refreshes pass neither, and refresh both mounts before one Jellyfin scan.
+    - Manual refreshes pass neither, refresh both mounts, and wait for the scan.
+    - Upload-triggered refreshes run the (slow) Jellyfin scan in the background so
+      the upload task leaves the dashboard immediately after the VFS refresh.
+    - ``scan=False`` performs only the fast VFS cache refresh.
     """
     import time
     global _last_scan_end_time, _refresh_lock
     from bot.storage_targets import get_all_targets, get_default_target, get_user_target
+    from bot.state import set_current_task_message
 
     start_time = time.time()
     is_manual = (target_dir is None)
@@ -271,6 +291,8 @@ async def refresh_jellyfin(telegram_msg=None, target_dir=None, recursive="true",
             logger.debug(f"Could not initialize status message: {e}")
 
     # 2. Step 1: Synchronous Rclone VFS Cache Refresh (one or both mounts)
+    label_text = ", ".join(t.label for t in targets_to_refresh)
+    set_current_task_message(f"🔄 Refreshing {label_text} file cache...")
     rc_failures = []
     for t in targets_to_refresh:
         rc_ok, rc_info = await _refresh_rclone_vfs(target_dir=target_dir, recursive=recursive, target=t)
@@ -278,42 +300,63 @@ async def refresh_jellyfin(telegram_msg=None, target_dir=None, recursive="true",
             rc_failures.append((t.label, rc_info))
     vfs_done_time = time.time()
 
+    if not scan:
+        logger.info("VFS-only refresh completed for %s", label_text)
+        return
+
     # 3. Step 2 & Step 3: Jellyfin Library Scan & TV Auto-Merger under concurrency lock
     if status_msg:
         await _safe_edit(status_msg, f"⏳ **[2/{total_steps}] Scanning Jellyfin media library...**")
 
-    async with _refresh_lock:
-        # Coalesce: if another scan finished after this VFS refresh, library is already up to date
-        if not is_manual and _last_scan_end_time > vfs_done_time:
-            logger.info("Jellyfin library was already scanned after this VFS sync. Skipping redundant scan.")
-            jf_ok, jf_info = True, "Already up to date"
-            merger_summary = "All episodes up to date" if is_tv_or_global else None
-        else:
-            jf_ok, jf_info = await _trigger_jellyfin_scan(status_msg=status_msg, step_prefix=f"[{2}/{total_steps}]")
-            _last_scan_end_time = time.time()
+    async def _finish_scan():
+        global _last_scan_end_time
+        jf_ok, jf_info = True, "Scan skipped"
+        merger_summary = None
+        try:
+            async with _refresh_lock:
+                # Coalesce: if another scan finished after this VFS refresh, library is already up to date
+                if not is_manual and _last_scan_end_time > vfs_done_time:
+                    logger.info("Jellyfin library was already scanned after this VFS sync. Skipping redundant scan.")
+                    jf_info = "Already up to date"
+                    merger_summary = "All episodes up to date" if is_tv_or_global else None
+                else:
+                    jf_ok, jf_info = await _trigger_jellyfin_scan(
+                        status_msg=status_msg, step_prefix=f"[{2}/{total_steps}]"
+                    )
+                    _last_scan_end_time = time.time()
 
-            if is_tv_or_global:
-                if status_msg:
-                    await _safe_edit(status_msg, f"⏳ **[3/{total_steps}] Grouping duplicate TV episodes...**")
-                merger_ok, merger_summary = await _run_tv_auto_merger()
-            else:
-                merger_summary = None
+                    if is_tv_or_global:
+                        if status_msg:
+                            await _safe_edit(status_msg, f"⏳ **[3/{total_steps}] Grouping duplicate TV episodes...**")
+                        merger_ok, merger_summary = await _run_tv_auto_merger()
+                    else:
+                        merger_summary = None
+        except Exception as e:
+            logger.exception("Background Jellyfin scan failed: %s", e)
+            jf_ok, jf_info = False, str(e)
 
-    # 4. Final permanent status message update
-    elapsed = round(time.time() - start_time, 1)
-    lines = [
-        "✅ **Media library refreshed & synced!**",
-        f"⏱️ Completed in **{elapsed}s**"
-    ]
-    for label, info in rc_failures:
-        lines.append(f"⚠️ **Rclone VFS ({label}):** {info}")
-    if not jf_ok:
-        lines.append(f"⚠️ **Jellyfin:** {jf_info}")
-    if merger_summary:
-        lines.append(f"🔄 **TV Auto-Merger:** {merger_summary}")
+        elapsed = round(time.time() - start_time, 1)
+        lines = [
+            "✅ **Media library refreshed & synced!**",
+            f"⏱️ Completed in **{elapsed}s**"
+        ]
+        for label, info in rc_failures:
+            lines.append(f"⚠️ **Rclone VFS ({label}):** {info}")
+        if not jf_ok:
+            lines.append(f"⚠️ **Jellyfin:** {jf_info}")
+        if merger_summary:
+            lines.append(f"🔄 **TV Auto-Merger:** {merger_summary}")
 
-    if status_msg:
-        await _safe_edit(status_msg, "\n".join(lines))
+        if status_msg:
+            await _safe_edit(status_msg, "\n".join(lines))
+
+    if is_manual:
+        await _finish_scan()
+    else:
+        task = asyncio.create_task(_finish_scan())
+        _background_scan_tasks.add(task)
+        task.add_done_callback(_background_scan_tasks.discard)
+        logger.info("Scheduled Jellyfin scan in background; upload task can finish now.")
 
 # ── File extension sniffing ──────────────────────────────────────────────────
 

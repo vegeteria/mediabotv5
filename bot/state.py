@@ -63,6 +63,16 @@ USER_STATES: dict[int, dict] = {}
 # keyed by task_id -> dict
 CALLBACK_STATES: dict[str, dict] = {}
 
+def set_current_task_message(text: str) -> bool:
+    """Update the dashboard message of the currently running GlobalTask, if any."""
+    current_asyncio_task = asyncio.current_task()
+    for task in list(GLOBAL_TASKS.values()):
+        if getattr(task, "asyncio_task", None) == current_asyncio_task:
+            task.message = text
+            return True
+    return False
+
+
 async def update_status_msg(status_msg, text: str):
 
     from bot.config import get_base_url
