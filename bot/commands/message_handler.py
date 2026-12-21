@@ -77,7 +77,9 @@ async def handle_message_input(client: Client, message: Message):
                 return
 
             from bot.helpers import get_clean_movie_name, get_existing_movie_folder
-            existing_folder = get_existing_movie_folder(movie_name)
+            from bot.storage_targets import get_user_target
+            target = get_user_target(user_id)
+            existing_folder = get_existing_movie_folder(movie_name, target=target)
             folder_name = existing_folder if existing_folder else get_clean_movie_name(movie_name)
 
             if quality and f" - {quality}" not in folder_name:
@@ -111,7 +113,7 @@ async def handle_message_input(client: Client, message: Message):
             except Exception:
                 pass
                 
-            await refresh_jellyfin(telegram_msg=final_bot_msg, target_dir=f"Movies/{folder_name}")
+            await refresh_jellyfin(telegram_msg=final_bot_msg, target_dir=f"Movies/{folder_name}", user_id=user_id)
 
                 
             if "task_id" in locals() and task_id:
@@ -157,8 +159,9 @@ async def handle_message_input(client: Client, message: Message):
     # ── series name ──────────────────────────────────────────────────────
     if user_id in USER_STATES and USER_STATES[user_id].get("step") == "wait_series_name":
         from bot.helpers import find_fuzzy_series_folder
+        from bot.storage_targets import get_user_target
         series_name = message.text.strip()
-        series_name = find_fuzzy_series_folder(series_name)
+        series_name = find_fuzzy_series_folder(series_name, target=get_user_target(user_id))
         USER_STATES[user_id]["series_name"] = series_name
         USER_STATES[user_id]["step"] = "wait_series_season"
         await message.reply_text(
@@ -191,8 +194,9 @@ async def handle_message_input(client: Client, message: Message):
                     await message.reply_text("❌ The downloaded archive was lost or deleted.")
                     return
 
-                series_name = find_fuzzy_series_folder(series_name)
-                
+                from bot.storage_targets import get_user_target
+                series_name = find_fuzzy_series_folder(series_name, target=get_user_target(user_id))
+
                 from bot.helpers import extract_quality
                 quality = extract_quality(filepath.name)
                 if not quality:
@@ -430,8 +434,9 @@ async def handle_message_input(client: Client, message: Message):
     # ── episode manual series name ───────────────────────────────────────
     elif user_id in USER_STATES and USER_STATES[user_id].get("step") == "wait_ep_manual_series":
         from bot.helpers import find_fuzzy_series_folder
+        from bot.storage_targets import get_user_target
         text = message.text.strip()
-        text = find_fuzzy_series_folder(text)
+        text = find_fuzzy_series_folder(text, target=get_user_target(user_id))
         USER_STATES[user_id]["series_name"] = text
         USER_STATES[user_id]["step"] = "wait_ep_manual_season_ep"
         await message.reply_text(
@@ -461,8 +466,9 @@ async def handle_message_input(client: Client, message: Message):
                     del USER_STATES[user_id]
                     return
 
-                series_name = find_fuzzy_series_folder(series_name)
-                
+                from bot.storage_targets import get_user_target
+                series_name = find_fuzzy_series_folder(series_name, target=get_user_target(user_id))
+
                 from bot.helpers import extract_quality
                 quality = extract_quality(filepath.name)
 
@@ -524,7 +530,7 @@ async def handle_message_input(client: Client, message: Message):
                 except Exception:
                     pass
                     
-                await refresh_jellyfin(telegram_msg=final_bot_msg, target_dir=f"Series/{series_name}/{season_folder}")
+                await refresh_jellyfin(telegram_msg=final_bot_msg, target_dir=f"Series/{series_name}/{season_folder}", user_id=user_id)
 
                     
                 if "task_id" in locals() and task_id:

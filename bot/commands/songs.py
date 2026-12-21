@@ -458,11 +458,18 @@ async def download_song(client: Client, message: Message):
         
         from bot.uploader import perform_autorclone
         from bot.helpers import refresh_jellyfin
-        _, final_bot_msg = await perform_autorclone(organized_dir, "Songs", status_msg, user_id=user_id, user_display=user_display)
-        
+        _, final_bot_msg = await perform_autorclone(
+            organized_dir,
+            "Songs",
+            status_msg,
+            user_id=user_id,
+            user_display=user_display,
+            share_folder=f"Songs/{safe_artist}/{safe_album}",
+        )
+
         # Refresh parent non-recursively so Rclone discovers the new Artist folders
-        await refresh_jellyfin(telegram_msg=None, target_dir="Songs", recursive="false")
-        await refresh_jellyfin(telegram_msg=final_bot_msg, target_dir=f"Songs/{safe_artist}")
+        await refresh_jellyfin(telegram_msg=None, target_dir="Songs", recursive="false", user_id=user_id)
+        await refresh_jellyfin(telegram_msg=final_bot_msg, target_dir=f"Songs/{safe_artist}", user_id=user_id)
         
     except Exception as e:
         if status_msg:

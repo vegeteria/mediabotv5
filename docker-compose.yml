@@ -25,7 +25,11 @@ services:
       - ./data:/app/data
       # Map rclone config so the container can upload to Google Drive
       - ~/.config/rclone:/root/.config/rclone:ro
-      # Map the host's rclone mount (read-only) for fast cloud fuzzy detection
+      # Teldrive fork rclone binary + API key (read-only)
+      - /usr/local/bin/rclone:/usr/local/bin/rclone:ro
+      - ~/.config/teldrive:/root/.config/teldrive:ro
+      # Map the host's rclone mounts (read-only) for fast cloud fuzzy detection
       # using 'rshared' propagation so the container automatically detects host remounts!
       - /mnt/gdrive:/mnt/gdrive:ro,rshared
+      - /mnt/teldrive:/mnt/teldrive:ro,rshared
     network_mode: host

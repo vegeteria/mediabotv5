@@ -9,13 +9,39 @@ Deep-link support:
 """
 
 from pyrogram import Client, filters
-from pyrogram.types import Message
+from pyrogram.enums import ParseMode
+from pyrogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 
 from bot.auth import auth_manager, require_auth
 from bot.config import OWNER_ID, logger
 from bot.deeplink import resolve_deep_link, VALID_PREFIXES
 from bot.state import USER_TASKS, USER_STATES
+from bot.storage_targets import get_target, get_user_target, resolve_target_alias
 from bot.user_settings import user_settings
+
+
+def _path_keyboard(current_key: str) -> InlineKeyboardMarkup:
+    rows = []
+    for key, label, icon in (
+        ("gdrive", "Google Drive", "☁️"),
+        ("teldrive", "Teldrive", "📡"),
+    ):
+        mark = "✅ " if key == current_key else ""
+        rows.append([InlineKeyboardButton(f"{mark}{icon} {label}", callback_data=f"path_set:{key}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _path_text(target, is_default: bool = False) -> str:
+    suffix = " _(default)_" if is_default else ""
+    return (
+        "📁 **Upload Destination**\n\n"
+        f"Your uploads currently go to: **{target.label}**{suffix}\n\n"
+        "Choose a destination below, or use `/path G` / `/path T`."
+    )
+
+
+def _can_use_path(user_id) -> bool:
+    return bool(user_id) and auth_manager.is_authorized(int(user_id))
 
 
 @Client.on_message(filters.command("start"))
@@ -69,10 +95,12 @@ async def start(client: Client, message: Message):
     )
 
     if is_auth:
+        current_target = get_user_target(user_id)
         msg += (
             "• `/movie <url>` (or reply to a video) - Download movie\n"
             "• `/series <url>` - Download & extract series\n"
             "• `/episode <url>` - Smart download & auto-route episode\n"
+            f"• `/path` - Change upload destination (current: **{current_target.label}**)\n"
             "• `/cancel` - Cancel active download tasks\n"
             "• `/status` - View all active bot downloads/uploads\n"
             "• `/adduser <user_id>` - Authorize a user\n"
@@ -257,6 +285,70 @@ async def set_throttle(client: Client, message: Message):
         await message.reply_text(f"✅ Your downloads are now set to **Direct Download** (1 Single Stream). No blocks merging!")
     elif tasks <= 20: # Should be true because of above cap
         await message.reply_text(f"✅ Your concurrent download blocks limit is set to: **{tasks}**")
+
+@Client.on_message(filters.command("path"))
+async def cmd_path(client: Client, message: Message):
+    """Show or change the per-user upload destination (owner + authorized users only)."""
+    user_id = message.from_user.id if message.from_user else None
+    if not _can_use_path(user_id):
+        await message.reply_text("⛔ Only the owner and authorized users can use `/path`.")
+        return
+
+    if len(message.command) > 1:
+        arg = " ".join(message.command[1:]).strip().lower()
+        target_key = resolve_target_alias(arg)
+        target = get_target(target_key)
+        if not target:
+            await message.reply_text(
+                "Usage:\n"
+                "• `/path` — show current destination and buttons\n"
+                "• `/path T` — upload to Teldrive\n"
+                "• `/path G` — upload to Google Drive",
+                parse_mode=ParseMode.MARKDOWN,
+            )
+            return
+
+        user_settings.set_user_target(user_id, target.key)
+        await message.reply_text(
+            f"✅ Upload destination set to **{target.label}**.",
+            reply_markup=_path_keyboard(target.key),
+            parse_mode=ParseMode.MARKDOWN,
+        )
+        return
+
+    target = get_user_target(user_id)
+    is_default = user_settings.get_user_target(user_id) is None
+    await message.reply_text(
+        _path_text(target, is_default=is_default),
+        reply_markup=_path_keyboard(target.key),
+        parse_mode=ParseMode.MARKDOWN,
+    )
+
+
+@Client.on_callback_query(filters.regex(r"^path_set:(gdrive|teldrive)$"))
+async def handle_path_callback(client: Client, query: CallbackQuery):
+    """Handle inline upload-destination buttons."""
+    user_id = query.from_user.id if query.from_user else None
+    if not _can_use_path(user_id):
+        await query.answer("⛔ Only the owner and authorized users can change this.", show_alert=True)
+        return
+
+    target = get_target(query.data.split(":", 1)[1])
+    if not target:
+        await query.answer("Unknown destination.", show_alert=True)
+        return
+
+    user_settings.set_user_target(user_id, target.key)
+    await query.answer(f"Upload destination set to {target.label}")
+    try:
+        await query.message.edit_text(
+            _path_text(target),
+            reply_markup=_path_keyboard(target.key),
+            parse_mode=ParseMode.MARKDOWN,
+        )
+    except Exception:
+        pass
+
 
 from bot.helpers import refresh_jellyfin
 

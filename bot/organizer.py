@@ -275,7 +275,7 @@ async def organize_and_upload_extracted(extract_dir: Path, series_name: str, sta
     except Exception:
         pass
         
-    await refresh_jellyfin(telegram_msg=final_bot_msg, target_dir=f"Series/{series_name}")
+    await refresh_jellyfin(telegram_msg=final_bot_msg, target_dir=f"Series/{series_name}", user_id=user_id)
 
 async def continue_series_processing(
     archive_path: Path,
@@ -287,18 +287,20 @@ async def continue_series_processing(
 ):
     """Decide whether we can auto-detect the series name/quality or must ask the user."""
     from bot.helpers import extract_quality
+    from bot.storage_targets import get_user_target
     quality = extract_quality(archive_path.name)
-    
+    target = get_user_target(user_id)
+
     series_name = None
     season = None
 
     if explicit_series_name:
-        series_name = find_fuzzy_series_folder(explicit_series_name)
+        series_name = find_fuzzy_series_folder(explicit_series_name, target=target)
     else:
         parsed = parse_series_archive_filename(archive_path.name)
         if parsed:
             series_name, season, quality_from_parse = parsed
-            series_name = find_fuzzy_series_folder(series_name)
+            series_name = find_fuzzy_series_folder(series_name, target=target)
             if not quality:
                 quality = quality_from_parse
         else:
@@ -306,7 +308,7 @@ async def continue_series_processing(
             parsed_ep = parse_episode_filename(archive_path.name)
             if parsed_ep:
                 series_name, season, _, quality_from_parse = parsed_ep
-                series_name = find_fuzzy_series_folder(series_name)
+                series_name = find_fuzzy_series_folder(series_name, target=target)
                 if not quality:
                     quality = quality_from_parse
 
@@ -641,34 +643,30 @@ async def process_archive_sequentially_loop(
             current_archive.unlink(missing_ok=True)
             
         # Manually trigger a single success notification at the very end
-        from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-        import os
-        from urllib.parse import quote
         from bot.config import GLOBAL_DASHBOARD_GROUPS
-        
-        final_remote_path = f"gdrive:Series/{series_name}" # Adjust depending on RCLONE_REMOTE/BASE
-        cloud_link_base = os.getenv("CLOUD_LINK_BASE", "")
-        index_url = os.getenv("INDEX_URL", "")
-        
-        kb = []
-        remote_path_no_drive = final_remote_path.split(":", 1)[-1].strip("/")
-        
-        if cloud_link_base:
-            cloud_url = f"{cloud_link_base}/{quote(remote_path_no_drive)}/"
-            kb.append([InlineKeyboardButton("☁️ Cloud Link", url=cloud_url)])
-            
-        if index_url:
-            index_url = index_url if index_url.endswith("/") else f"{index_url}/"
-            kb.append([InlineKeyboardButton("⚡ Index Link", url=f"{index_url}{quote(remote_path_no_drive)}/")])
-                
+        from bot.storage_targets import get_user_target
+        from bot.uploader import build_upload_keyboard
+
+        target = get_user_target(user_id)
+        client = getattr(status_msg, "_client", None)
+        final_remote_path = target.build_remote_path(f"Series/{series_name}")
+
+        share_folder = f"Series/{series_name}" if target.key == "teldrive" else None
+        reply_markup = await build_upload_keyboard(
+            target,
+            final_remote_path,
+            share_folder=share_folder,
+            is_file=False,
+        )
+
         final_msg = (
             f"✅ **Process Complete (Sequential)!**\n\n"
             f"📁 **Item:** `{series_name}`\n"
+            f"🗄 **Destination:** {target.label}\n"
             f"📍 **Remote:** `{final_remote_path}`"
         )
-        reply_markup = InlineKeyboardMarkup(kb) if kb else None
-        
-        if user_id:
+
+        if user_id and client:
             try:
                 await client.send_message(
                     chat_id=user_id,
@@ -678,25 +676,26 @@ async def process_archive_sequentially_loop(
                 )
             except Exception:
                 pass
-                
+
         user_display = "Unknown"
         if getattr(status_msg, "chat", None) and status_msg.chat.type == "private":
             user_display = status_msg.chat.username or status_msg.chat.first_name or "Unknown"
             if status_msg.chat.username:
                 user_display = f"@{user_display}"
-                
+
         group_msg = f"🎉 **Sequential Upload Complete for {user_display}!**\n\n" + final_msg.replace("✅ **Process Complete (Sequential)!**\n\n", "")
 
-        for group_id in GLOBAL_DASHBOARD_GROUPS:
-            try:
-                await client.send_message(
-                    chat_id=group_id,
-                    text=group_msg,
-                    parse_mode=ParseMode.MARKDOWN,
-                    reply_markup=reply_markup
-                )
-            except Exception:
-                pass
+        if client:
+            for group_id in GLOBAL_DASHBOARD_GROUPS:
+                try:
+                    await client.send_message(
+                        chat_id=group_id,
+                        text=group_msg,
+                        parse_mode=ParseMode.MARKDOWN,
+                        reply_markup=reply_markup
+                    )
+                except Exception:
+                    pass
                 
         try:
             await status_msg.delete()

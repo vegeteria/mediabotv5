@@ -100,6 +100,15 @@ def check_already_merged(items):
                 return True
     return False
 
+def source_root(path):
+    """Return the mount root prefix so versions never merge across GDrive/Teldrive."""
+    normalized = normalize_path(path)
+    parts = [p for p in normalized.split('/') if p]
+    if normalized.startswith('/'):
+        return '/' + '/'.join(parts[:3])
+    return '/'.join(parts[:3])
+
+
 def run_auto_merger():
     total_merged = 0
 
@@ -115,14 +124,15 @@ def run_auto_merger():
         for ep in episodes:
             s, e = extract_episode_info(ep)
             if s is not None and e is not None:
-                grouped[f"S{s:02d}E{e:02d}"].append(ep)
+                root = source_root(ep.get('Path', ''))
+                grouped[(root, f"S{s:02d}E{e:02d}")].append(ep)
 
-        for ep_key, items in grouped.items():
+        for (root, ep_key), items in grouped.items():
             if len(items) < 2 or check_already_merged(items):
                 continue
 
             ids_to_merge = [i['Id'] for i in items]
-            print(f"🔄 Merging {series_name} - {ep_key} ({len(ids_to_merge)} versions)...")
+            print(f"🔄 Merging {series_name} - {ep_key} ({root}) ({len(ids_to_merge)} versions)...")
             
             if merge_ids(ids_to_merge):
                 total_merged += 1

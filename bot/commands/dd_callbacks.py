@@ -636,7 +636,9 @@ async def process_movie_post(status_msg, user_id, filepath, state=None):
 
         ext = get_file_extension(filepath)
         from bot.helpers import get_clean_movie_name, get_existing_movie_folder
-        existing_folder = get_existing_movie_folder(filepath.stem)
+        from bot.storage_targets import get_user_target
+        target = get_user_target(user_id)
+        existing_folder = get_existing_movie_folder(filepath.stem, target=target)
         folder_name = existing_folder if existing_folder else get_clean_movie_name(filepath.stem)
 
         if quality and f" - {quality}" not in folder_name:
@@ -663,7 +665,7 @@ async def process_movie_post(status_msg, user_id, filepath, state=None):
         except Exception:
             pass
             
-        await refresh_jellyfin(telegram_msg=final_bot_msg, target_dir=f"Movies/{folder_name}")
+        await refresh_jellyfin(telegram_msg=final_bot_msg, target_dir=f"Movies/{folder_name}", user_id=user_id)
     else:
         USER_STATES[user_id] = {"step": "wait_movie_name", "filepath": str(filepath), "task_id": state.get("task_id") if state else None}
         from bot.state import preserve_task_for_user_input
@@ -734,7 +736,8 @@ async def process_episode_post(status_msg, user_id, filepath, state=None):
                 )
             return
 
-        series_name = find_fuzzy_series_folder(series_name)
+        from bot.storage_targets import get_user_target
+        series_name = find_fuzzy_series_folder(series_name, target=get_user_target(user_id))
         dest_series_dir = BASE_SERIES / series_name
         season_folder = find_fuzzy_season_folder(dest_series_dir, season)
         dest_folder = dest_series_dir / season_folder
@@ -762,7 +765,7 @@ async def process_episode_post(status_msg, user_id, filepath, state=None):
         except Exception:
             pass
             
-        await refresh_jellyfin(telegram_msg=final_bot_msg, target_dir=f"Series/{series_name}/{season_folder}")
+        await refresh_jellyfin(telegram_msg=final_bot_msg, target_dir=f"Series/{series_name}/{season_folder}", user_id=user_id)
     else:
         USER_STATES[user_id] = {"step": "wait_ep_manual_series", "filepath": str(filepath)}
         from bot.state import preserve_task_for_user_input
@@ -799,6 +802,8 @@ async def handle_direct_link_probe(message, user_id, url, dl_type):
     if not IS_DUPLICATE_ALLOWED:
         from bot.downloader import AsyncDownloader
         from bot.helpers import extract_quality, find_fuzzy_movie_folder, check_episode_exists_in_cloud, parse_episode_filename, parse_movie_filename
+        from bot.storage_targets import get_user_target
+        target = get_user_target(user_id)
         
         status_msg = await message.reply_text("🔍 Analyzing link...")
         aborted = False
@@ -808,7 +813,7 @@ async def handle_direct_link_probe(message, user_id, url, dl_type):
             
             if dl_type == "movie":
                 clean_title = parse_movie_filename(filename)
-                exists, existing_qs = find_fuzzy_movie_folder(clean_title)
+                exists, existing_qs = find_fuzzy_movie_folder(clean_title, target=target)
                 if exists:
                     if quality and quality in existing_qs:
                         await status_msg.edit_text(f"❌ Aborted: Movie **{filename}** already exists in **{quality}** on your server!")
@@ -823,7 +828,7 @@ async def handle_direct_link_probe(message, user_id, url, dl_type):
                 if parsed:
                     s_name, s_num, e_num, e_qual = parsed
                     e_qual = e_qual or quality
-                    if e_qual and check_episode_exists_in_cloud(s_name, s_num, e_num, e_qual):
+                    if e_qual and check_episode_exists_in_cloud(s_name, s_num, e_num, e_qual, target=target):
                         await status_msg.edit_text(f"❌ Aborted: **{s_name} S{s_num}E{e_num}** already exists in **{e_qual}** on your server!")
                         aborted = True
                         return

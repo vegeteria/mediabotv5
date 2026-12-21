@@ -50,7 +50,8 @@ async def handle_multipart_series(client, message, urls: list[str], explicit_ser
                 s_name, s_num, _ = parsed
                 s_name = explicit_series_name or s_name
                 if q and s_num is not None:
-                    if check_season_exists_in_cloud(s_name, s_num, q):
+                    from bot.storage_targets import get_user_target
+                    if check_season_exists_in_cloud(s_name, s_num, q, target=get_user_target(user_id)):
                         await update_status_msg(status_msg, f"❌ **Aborted:** Season {s_num} of **{s_name}** already exists in **{q}** on your server!")
                         return
         

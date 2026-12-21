@@ -232,9 +232,11 @@ async def _start_download(query, user_id, state):
     from bot.config import IS_DUPLICATE_ALLOWED
     if not IS_DUPLICATE_ALLOWED:
         from bot.helpers import find_fuzzy_movie_folder, check_season_exists_in_cloud
+        from bot.storage_targets import get_user_target
+        target = get_user_target(user_id)
         try:
             if state["type"] == "movie":
-                exists, existing_qs = find_fuzzy_movie_folder(title, dub)
+                exists, existing_qs = find_fuzzy_movie_folder(title, dub, target=target)
                 # if we didn't resolve quality, best defaults to 1080p in moviebox
                 check_q = "1080p" if resolved_quality == "best" else resolved_quality
                 if exists and check_q in existing_qs:
@@ -244,7 +246,7 @@ async def _start_download(query, user_id, state):
                 if state.get("scope") != "auto":
                     s = state.get("season", 1)
                     check_q = "1080p" if resolved_quality == "best" else resolved_quality
-                    if check_season_exists_in_cloud(title, s, check_q, dub):
+                    if check_season_exists_in_cloud(title, s, check_q, dub, target=target):
                         await query.message.reply_text(f"❌ Aborted: **{title} Season {s}** already exists in **{check_q}** on your server!")
                         return
         except OSError as e:
@@ -445,7 +447,8 @@ async def _start_download(query, user_id, state):
                 base_movie_name = re.sub(r'[<>:"/\\|?*]', "_", base_movie_name)
                 
                 from bot.helpers import get_existing_movie_folder
-                existing_folder = get_existing_movie_folder(title)
+                from bot.storage_targets import get_user_target
+                existing_folder = get_existing_movie_folder(title, target=get_user_target(user_id))
                 
                 if existing_folder:
                     movie_folder = existing_folder
@@ -464,20 +467,18 @@ async def _start_download(query, user_id, state):
                 _, final_bot_msg = await perform_autorclone(target_dir, f"Movies/{movie_folder}", query.message, user_id=user_id, user_display=user_display)
             else:
                 from bot.helpers import find_fuzzy_series_folder, find_fuzzy_season_folder
-                from bot.config import RCLONE_MOUNT_DIR, RCLONE_BASE_DIR
-                series_folder = find_fuzzy_series_folder(title)
-                
+                from bot.storage_targets import get_mount_root, get_user_target
+                target = get_user_target(user_id)
+                series_folder = find_fuzzy_series_folder(title, target=target)
+
                 # Rename the structural series folders created by moviebox inside target_dir
                 for item in list(target_dir.iterdir()):
                     if item.is_dir():
                         new_series_dir = target_dir / series_folder
                         if item != new_series_dir:
                             item.rename(new_series_dir)
-                        
-                        cloud_series_dir = Path(RCLONE_MOUNT_DIR)
-                        if RCLONE_BASE_DIR:
-                            cloud_series_dir = cloud_series_dir / RCLONE_BASE_DIR
-                        cloud_series_dir = cloud_series_dir / "Series" / series_folder
+
+                        cloud_series_dir = get_mount_root(target) / "Series" / series_folder
 
                         # Append suffix to episode files inside season folders
                         for season_dir in list(new_series_dir.iterdir()):
@@ -507,7 +508,7 @@ async def _start_download(query, user_id, state):
                 pass
                 
             from bot.helpers import refresh_jellyfin
-            await refresh_jellyfin(telegram_msg=final_bot_msg, target_dir="Series")
+            await refresh_jellyfin(telegram_msg=final_bot_msg, target_dir="Series", user_id=user_id)
 
             if "task_id" in locals() and task_id:
 
@@ -1005,7 +1006,8 @@ async def handle_callback_query(client: Client, query: CallbackQuery):
         from bot.config import IS_DUPLICATE_ALLOWED
         if not IS_DUPLICATE_ALLOWED and quality:
             from bot.helpers import check_episode_exists_in_cloud
-            if check_episode_exists_in_cloud(series_name, season, episode, quality):
+            from bot.storage_targets import get_user_target
+            if check_episode_exists_in_cloud(series_name, season, episode, quality, target=get_user_target(user_id)):
                 await query.edit_message_text(f"❌ Aborted: **{series_name} S{season}E{episode}** already exists in **{quality}** on your server!")
                 filepath.unlink(missing_ok=True)
                 return
@@ -1046,7 +1048,7 @@ async def handle_callback_query(client: Client, query: CallbackQuery):
         except Exception:
             pass
             
-        await refresh_jellyfin(telegram_msg=final_bot_msg, target_dir=f"Series/{series_name}/{season_folder}")
+        await refresh_jellyfin(telegram_msg=final_bot_msg, target_dir=f"Series/{series_name}/{season_folder}", user_id=user_id)
 
             
         if "task_id" in locals() and task_id:
@@ -1088,7 +1090,8 @@ async def handle_callback_query(client: Client, query: CallbackQuery):
         from bot.config import IS_DUPLICATE_ALLOWED
         if not IS_DUPLICATE_ALLOWED and quality and season is not None:
             from bot.helpers import check_season_exists_in_cloud
-            if check_season_exists_in_cloud(series_name, season, quality):
+            from bot.storage_targets import get_user_target
+            if check_season_exists_in_cloud(series_name, season, quality, target=get_user_target(user_id)):
                 await query.edit_message_text(f"❌ Aborted: Season {season} of **{series_name}** already exists in **{quality}** on your server!")
                 filepath.unlink(missing_ok=True)
                 return
@@ -1131,9 +1134,11 @@ async def handle_callback_query(client: Client, query: CallbackQuery):
             return
 
         from bot.config import IS_DUPLICATE_ALLOWED
+        from bot.storage_targets import get_user_target
+        target = get_user_target(user_id)
         if not IS_DUPLICATE_ALLOWED and quality:
             from bot.helpers import find_fuzzy_movie_folder
-            exists, existing_qs = find_fuzzy_movie_folder(movie_name)
+            exists, existing_qs = find_fuzzy_movie_folder(movie_name, target=target)
             if exists and quality in existing_qs:
                 await query.edit_message_text(f"❌ Aborted: Movie **{movie_name}** already exists in **{quality}** on your server!")
                 filepath.unlink(missing_ok=True)
@@ -1142,7 +1147,7 @@ async def handle_callback_query(client: Client, query: CallbackQuery):
         from bot.helpers import get_file_extension
         ext = get_file_extension(filepath)
         from bot.helpers import get_clean_movie_name, get_existing_movie_folder
-        existing_folder = get_existing_movie_folder(movie_name)
+        existing_folder = get_existing_movie_folder(movie_name, target=target)
         folder_name = existing_folder if existing_folder else get_clean_movie_name(movie_name)
         
         if quality and f" - {quality}" not in folder_name:
@@ -1173,7 +1178,7 @@ async def handle_callback_query(client: Client, query: CallbackQuery):
         except Exception:
             pass
             
-        await refresh_jellyfin(telegram_msg=final_bot_msg, target_dir=f"Movies/{folder_name}")
+        await refresh_jellyfin(telegram_msg=final_bot_msg, target_dir=f"Movies/{folder_name}", user_id=user_id)
 
             
         if "task_id" in locals() and task_id:

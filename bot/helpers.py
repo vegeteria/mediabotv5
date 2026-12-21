@@ -42,62 +42,82 @@ async def _safe_edit(msg, text: str):
     except Exception as e:
         logger.debug(f"Could not edit status message: {e}")
 
-async def _refresh_rclone_vfs(target_dir: Optional[str] = None, recursive: str = "true") -> tuple[bool, str]:
-    """Synchronously refreshes Rclone VFS cache, with automatic parent fallback for newly added folders."""
-    from bot.config import RCLONE_BASE_DIR, RCLONE_RC_URL
-    import os
-    
-    rc_url = RCLONE_RC_URL or os.getenv("RCLONE_RC_URL", "http://localhost:5572").rstrip("/")
+async def _refresh_rclone_vfs(target_dir: Optional[str] = None, recursive: str = "true", target=None) -> tuple[bool, str]:
+    """Synchronously refreshes a target's Rclone VFS cache with parent/category fallbacks."""
+    from bot.storage_targets import get_default_target
+
+    target = target or get_default_target()
+    rc_url = target.rc_url
+    base_dir = (target.remote_base or "").strip("/")
+
     if target_dir:
-        if RCLONE_BASE_DIR:
-            dir_path = f"{RCLONE_BASE_DIR}/{target_dir}".strip("/")
-        else:
-            dir_path = str(target_dir).strip("/")
+        dir_path = f"{base_dir}/{str(target_dir).strip('/')}" if base_dir else str(target_dir).strip("/")
     else:
-        dir_path = RCLONE_BASE_DIR or ""
+        dir_path = base_dir
 
     timeout = aiohttp.ClientTimeout(total=60)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            payload = {
-                "dir": dir_path,
-                "recursive": recursive,
-                "_async": "false"
-            }
-            logger.info(f"Sending VFS refresh to Rclone RC ({rc_url})... dir='{dir_path}', recursive={recursive}")
-            async with session.post(f"{rc_url}/vfs/refresh", json=payload) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    result = data.get("result", {})
-                    # If target directory was brand new, Rclone VFS returns "file does not exist"
-                    has_not_found = any("file does not exist" in str(v).lower() for v in result.values())
-                    if has_not_found and dir_path:
-                        top_category = dir_path.split("/")[0]
-                        logger.warning(
-                            f"Rclone VFS returned 'file does not exist' for '{dir_path}'. "
-                            f"Fallback refreshing top-level category '{top_category}'..."
-                        )
-                        fallback_payload = {
-                            "dir": top_category,
-                            "recursive": "true",
-                            "_async": "false"
-                        }
-                        async with session.post(f"{rc_url}/vfs/refresh", json=fallback_payload) as fb_resp:
-                            if fb_resp.status == 200:
-                                logger.info(f"Top-level category '{top_category}' refreshed successfully in Rclone VFS.")
-                                return True, "Refreshed parent category"
-                            else:
-                                err = await fb_resp.text()
-                                logger.warning(f"Fallback VFS refresh failed ({fb_resp.status}): {err}")
-                                return False, f"Fallback failed: {err}"
-                    logger.info(f"Rclone VFS cache refreshed successfully for '{dir_path}'.")
-                    return True, "Cache updated"
-                else:
+            async def _post_refresh(refresh_dir: str, rec: str):
+                payload = {
+                    "dir": refresh_dir,
+                    "recursive": rec,
+                    "_async": "false"
+                }
+                logger.info(
+                    "Sending VFS refresh to Rclone RC (%s, %s)... dir='%s', recursive=%s",
+                    target.key, rc_url, refresh_dir, rec,
+                )
+                async with session.post(f"{rc_url}/vfs/refresh", json=payload) as resp:
+                    if resp.status == 200:
+                        return True, await resp.json()
                     err = await resp.text()
-                    logger.warning(f"Rclone RC returned HTTP {resp.status}: {err}")
+                    logger.warning("Rclone RC (%s) returned HTTP %s: %s", target.key, resp.status, err)
                     return False, f"HTTP {resp.status}"
+
+            ok, data_or_err = await _post_refresh(dir_path, recursive)
+            data = data_or_err if ok else {}
+            result = data.get("result", {}) if isinstance(data, dict) else {}
+            has_not_found = (not ok) or any("file does not exist" in str(v).lower() for v in result.values())
+
+            if has_not_found:
+                if dir_path:
+                    top_category = dir_path.split("/")[0]
+                    if top_category and top_category != dir_path:
+                        logger.warning(
+                            "Rclone VFS returned 'file does not exist' for '%s'. "
+                            "Fallback refreshing top-level category '%s'...",
+                            dir_path, top_category,
+                        )
+                        fb_ok, fb_data = await _post_refresh(top_category, "true")
+                        if fb_ok:
+                            logger.info("Top-level category '%s' refreshed successfully in Rclone VFS.", top_category)
+                            return True, "Refreshed parent category"
+                        return False, "Fallback failed"
+                    if not ok:
+                        return False, data_or_err
+                    logger.warning("Rclone VFS returned 'file does not exist' for '%s'.", dir_path)
+                    return False, "file does not exist"
+                else:
+                    # Root refresh is unsupported on Teldrive; refresh the known top-level categories.
+                    refreshed_any = False
+                    for category in ("Movies", "Series", "Songs"):
+                        cat_path = f"{base_dir}/{category}" if base_dir else category
+                        cat_ok, cat_data = await _post_refresh(cat_path, "true")
+                        if cat_ok:
+                            cat_result = (cat_data or {}).get("result", {}) if isinstance(cat_data, dict) else {}
+                            cat_missing = any("file does not exist" in str(v).lower() for v in cat_result.values())
+                            if not cat_missing:
+                                refreshed_any = True
+                    if refreshed_any:
+                        logger.info("Rclone VFS categories refreshed successfully for '%s'.", target.key)
+                        return True, "Cache updated"
+                    return False, "file does not exist"
+
+            logger.info("Rclone VFS cache refreshed successfully for '%s' (%s).", target.key, dir_path)
+            return True, "Cache updated"
     except Exception as e:
-        logger.error(f"Could not reach Rclone RC at {rc_url}: {e}")
+        logger.error("Could not reach Rclone RC at %s (%s): %s", rc_url, target.key, e)
         return False, f"Unreachable ({e})"
 
 async def _trigger_jellyfin_scan(status_msg=None, step_prefix: str = "[2/3]") -> tuple[bool, str]:
@@ -209,16 +229,30 @@ async def _run_tv_auto_merger() -> tuple[bool, str]:
         logger.error(f"Could not execute auto_merger.py: {e}")
         return False, str(e)
 
-async def refresh_jellyfin(telegram_msg=None, target_dir=None, recursive="true"):
-    """Trigger rclone VFS refresh, Jellyfin library scan, and TV Auto-Merger with in-place status tracking."""
+async def refresh_jellyfin(telegram_msg=None, target_dir=None, recursive="true", target=None, user_id=None):
+    """Trigger rclone VFS refresh, Jellyfin library scan, and TV Auto-Merger with in-place status tracking.
+
+    - Target-specific refreshes pass ``target`` (or ``user_id``) and a ``target_dir``.
+    - Manual refreshes pass neither, and refresh both mounts before one Jellyfin scan.
+    """
     import time
     global _last_scan_end_time, _refresh_lock
+    from bot.storage_targets import get_all_targets, get_default_target, get_user_target
 
     start_time = time.time()
     is_manual = (target_dir is None)
     target_str = str(target_dir).lower() if target_dir else ""
     is_tv_or_global = is_manual or target_str.startswith("series") or ("series" in target_str)
     total_steps = 3 if is_tv_or_global else 2
+
+    if target is not None:
+        targets_to_refresh = [target]
+    elif is_manual:
+        targets_to_refresh = list(get_all_targets())
+    elif user_id is not None:
+        targets_to_refresh = [get_user_target(user_id)]
+    else:
+        targets_to_refresh = [get_default_target()]
 
     # 1. Determine status message handling
     status_msg = None
@@ -236,8 +270,12 @@ async def refresh_jellyfin(telegram_msg=None, target_dir=None, recursive="true")
         except Exception as e:
             logger.debug(f"Could not initialize status message: {e}")
 
-    # 2. Step 1: Synchronous Rclone VFS Cache Refresh
-    rc_ok, rc_info = await _refresh_rclone_vfs(target_dir=target_dir, recursive=recursive)
+    # 2. Step 1: Synchronous Rclone VFS Cache Refresh (one or both mounts)
+    rc_failures = []
+    for t in targets_to_refresh:
+        rc_ok, rc_info = await _refresh_rclone_vfs(target_dir=target_dir, recursive=recursive, target=t)
+        if not rc_ok:
+            rc_failures.append((t.label, rc_info))
     vfs_done_time = time.time()
 
     # 3. Step 2 & Step 3: Jellyfin Library Scan & TV Auto-Merger under concurrency lock
@@ -267,8 +305,8 @@ async def refresh_jellyfin(telegram_msg=None, target_dir=None, recursive="true")
         "✅ **Media library refreshed & synced!**",
         f"⏱️ Completed in **{elapsed}s**"
     ]
-    if not rc_ok:
-        lines.append(f"⚠️ **Rclone VFS:** {rc_info}")
+    for label, info in rc_failures:
+        lines.append(f"⚠️ **Rclone VFS ({label}):** {info}")
     if not jf_ok:
         lines.append(f"⚠️ **Jellyfin:** {jf_info}")
     if merger_summary:
@@ -312,15 +350,12 @@ def clean_folder_name(name: str) -> str:
     return re.sub(r"[\W_]+", "", base_name).lower()
 
 
-def find_fuzzy_series_folder(series_name: str) -> str:
-    """Case-insensitive match of an existing folder in cloud mount then BASE_SERIES."""
-    from bot.config import RCLONE_MOUNT_DIR, RCLONE_BASE_DIR
+def find_fuzzy_series_folder(series_name: str, target=None) -> str:
+    """Case-insensitive match of an existing folder in the selected cloud mount then BASE_SERIES."""
+    from bot.storage_targets import get_mount_root
     clean_target = clean_folder_name(series_name)
 
-    cloud_dir = Path(RCLONE_MOUNT_DIR)
-    if RCLONE_BASE_DIR:
-        cloud_dir = cloud_dir / RCLONE_BASE_DIR
-    cloud_dir = cloud_dir / "Series"
+    cloud_dir = get_mount_root(target) / "Series"
     
     if cloud_dir.exists():
         for item in cloud_dir.iterdir():
@@ -350,15 +385,12 @@ def find_fuzzy_season_folder(series_dir: Path, season: int) -> str:
     return f"Season {season}"
 
 
-def find_fuzzy_movie_folder(movie_name: str, dub: str = None) -> tuple[bool, list[str]]:
-    """Returns (True, list_of_qualities) if movie exists in cloud mount."""
-    from bot.config import RCLONE_MOUNT_DIR, RCLONE_BASE_DIR
+def find_fuzzy_movie_folder(movie_name: str, dub: str = None, target=None) -> tuple[bool, list[str]]:
+    """Returns (True, list_of_qualities) if movie exists in the selected cloud mount."""
+    from bot.storage_targets import get_mount_root
     clean_target = clean_folder_name(movie_name)
 
-    cloud_dir = Path(RCLONE_MOUNT_DIR)
-    if RCLONE_BASE_DIR:
-        cloud_dir = cloud_dir / RCLONE_BASE_DIR
-    cloud_dir = cloud_dir / "Movies"
+    cloud_dir = get_mount_root(target) / "Movies"
     
     if cloud_dir.exists():
         for item in cloud_dir.iterdir():
@@ -393,13 +425,10 @@ def find_fuzzy_movie_folder(movie_name: str, dub: str = None) -> tuple[bool, lis
     return False, []
 
 
-def check_episode_exists_in_cloud(series_name: str, season: int, episode: int, quality: str, dub: str = None) -> bool:
-    """Check if specific episode and quality exist in cloud mount."""
-    from bot.config import RCLONE_MOUNT_DIR, RCLONE_BASE_DIR
-    cloud_dir = Path(RCLONE_MOUNT_DIR)
-    if RCLONE_BASE_DIR:
-        cloud_dir = cloud_dir / RCLONE_BASE_DIR
-    cloud_dir = cloud_dir / "Series"
+def check_episode_exists_in_cloud(series_name: str, season: int, episode: int, quality: str, dub: str = None, target=None) -> bool:
+    """Check if specific episode and quality exist in the selected cloud mount."""
+    from bot.storage_targets import get_mount_root
+    cloud_dir = get_mount_root(target) / "Series"
     
     clean_target = clean_folder_name(series_name)
     series_match = None
@@ -432,13 +461,10 @@ def check_episode_exists_in_cloud(series_name: str, season: int, episode: int, q
     return False
 
 
-def check_season_exists_in_cloud(series_name: str, season: int, quality: str, dub: str = None) -> bool:
-    """Check if ANY episode of this season exists in requested quality in cloud mount."""
-    from bot.config import RCLONE_MOUNT_DIR, RCLONE_BASE_DIR
-    cloud_dir = Path(RCLONE_MOUNT_DIR)
-    if RCLONE_BASE_DIR:
-        cloud_dir = cloud_dir / RCLONE_BASE_DIR
-    cloud_dir = cloud_dir / "Series"
+def check_season_exists_in_cloud(series_name: str, season: int, quality: str, dub: str = None, target=None) -> bool:
+    """Check if ANY episode of this season exists in requested quality in the selected cloud mount."""
+    from bot.storage_targets import get_mount_root
+    cloud_dir = get_mount_root(target) / "Series"
     
     clean_target = clean_folder_name(series_name)
     series_match = None
@@ -599,15 +625,12 @@ def get_clean_movie_name(raw_name: str) -> str:
         return f"{name} ({year})"
     return raw_name
 
-def get_existing_movie_folder(movie_name: str) -> Optional[str]:
-    """Returns the exact name of an existing movie folder in the cloud mount using fuzzy matching."""
-    from bot.config import RCLONE_MOUNT_DIR, RCLONE_BASE_DIR
+def get_existing_movie_folder(movie_name: str, target=None) -> Optional[str]:
+    """Returns the exact name of an existing movie folder in the selected cloud mount using fuzzy matching."""
+    from bot.storage_targets import get_mount_root
     clean_target = clean_folder_name(movie_name)
 
-    cloud_dir = Path(RCLONE_MOUNT_DIR)
-    if RCLONE_BASE_DIR:
-        cloud_dir = cloud_dir / RCLONE_BASE_DIR
-    cloud_dir = cloud_dir / "Movies"
+    cloud_dir = get_mount_root(target) / "Movies"
     
     if cloud_dir.exists():
         for item in cloud_dir.iterdir():
