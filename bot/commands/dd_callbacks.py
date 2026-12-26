@@ -360,7 +360,6 @@ async def handle_dd_callback(client: Client, query: CallbackQuery):
                         
                         multipart_urls = state.get("multipart_urls", [])
                         if multipart_urls:
-                            from bot.config import BASE_SERIES
                             from bot.organizer import extract_series_archive_only
                             unorganized_dir = BASE_SERIES / ".unorganized"
                             for i, m_url in enumerate(multipart_urls, 1):
@@ -387,7 +386,6 @@ async def handle_dd_callback(client: Client, query: CallbackQuery):
                                         silent=True
                                     )
                                 except Exception as e:
-                                    from bot.config import logger
                                     logger.error(f"Failed to process archive {i+1} in batch: {e}")
                                     continue
                 finally:
