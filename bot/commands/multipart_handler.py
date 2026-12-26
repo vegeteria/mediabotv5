@@ -32,11 +32,17 @@ async def handle_multipart_series(client, message, urls: list[str], explicit_ser
         for i, url in enumerate(urls, 1):
             await update_status_msg(status_msg, f"🔍 **Probing Links ({i}/{len(urls)})...**")
             filename = await AsyncDownloader.probe_filename(url)
-            if re.search(r'\.part[0-9]+\.rar$|\.r[0-9]{2,3}$|\.7z\.[0-9]{3}$|\.z[0-9]{2,3}$', filename, re.IGNORECASE):
+            if re.search(r'\.part[0-9]+\.rar$|\.r[0-9]{2,3}$|\.(?:7z|zip|rar)\.[0-9]{3}$|\.z[0-9]{2,3}$', filename, re.IGNORECASE):
                 split_volumes.append((url, filename))
             else:
                 independent.append((url, filename))
-                
+
+        def _volume_sort_key(item):
+            return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", item[1])]
+
+        if split_volumes:
+            split_volumes.sort(key=_volume_sort_key)
+
         is_split = len(split_volumes) > 0
         unorganized_dir = BASE_SERIES / ".unorganized"
         
@@ -89,12 +95,14 @@ async def handle_multipart_series(client, message, urls: list[str], explicit_ser
                 curr_task = asyncio.current_task()
                 task_id = next((k for k, v in GLOBAL_TASKS.items() if getattr(v, "asyncio_task", None) == curr_task), None)
                 
+                from bot.state import preserve_task_for_user_input
                 USER_STATES[user_id] = {
                     "step": "wait_series_password",
                     "filepath": str(first_vol),
                     "explicit_series_name": explicit_series_name,
                     "task_id": task_id,
                 }
+                preserve_task_for_user_input(USER_STATES[user_id], "⏸️ **Waiting for User Input**\nPlease enter the archive password in Telegram.")
                 await update_status_msg(status_msg, f"🔒 The archive `{first_vol.name}` is password protected.\n\nPlease enter the **password**:")
                 return
 
@@ -126,6 +134,7 @@ async def handle_multipart_series(client, message, urls: list[str], explicit_ser
                 curr_task = asyncio.current_task()
                 task_id = next((k for k, v in GLOBAL_TASKS.items() if getattr(v, "asyncio_task", None) == curr_task), None)
                 
+                from bot.state import preserve_task_for_user_input
                 USER_STATES[user_id] = {
                     "step": "wait_series_password",
                     "filepath": str(first_path),
@@ -133,6 +142,7 @@ async def handle_multipart_series(client, message, urls: list[str], explicit_ser
                     "task_id": task_id,
                     "multipart_urls": [u for u, _ in independent[1:]] # Save remaining urls!
                 }
+                preserve_task_for_user_input(USER_STATES[user_id], "⏸️ **Waiting for User Input**\nPlease enter the archive password in Telegram.")
                 await update_status_msg(status_msg, f"🔒 The archive `{first_path.name}` is password protected.\n\nPlease enter the **password**:")
                 return
                 

@@ -11,7 +11,13 @@ from pathlib import Path
 from typing import Optional
 
 from bot.config import BASE_SERIES, SEASON_PATTERNS, VIDEO_EXTENSIONS, logger
-from bot.helpers import find_fuzzy_series_folder, parse_series_archive_filename, refresh_jellyfin
+from bot.helpers import (
+    extract_quality,
+    find_fuzzy_series_folder,
+    find_video_files,
+    parse_series_archive_filename,
+    refresh_jellyfin,
+)
 from bot.state import USER_STATES, USER_TASKS
 
 
@@ -37,12 +43,21 @@ class SeasonOrganizer:
     def _organize_sync(series_dir: Path, fallback_season: Optional[int] = None, quality: Optional[str] = None) -> dict:
         stats = {"moved": 0, "unknown": 0}
 
-        video_files = []
-        for ext in VIDEO_EXTENSIONS:
-            video_files.extend(series_dir.rglob(f"*{ext}"))
+        video_files = find_video_files(series_dir)
 
         for video_path in video_files:
             season = SeasonOrganizer.detect_season(video_path.name)
+            if season is None:
+                # Check parent folders like "Season 1" or "S01" for season markers
+                try:
+                    rel_parents = video_path.relative_to(series_dir).parts[:-1]
+                except ValueError:
+                    rel_parents = ()
+                for part in reversed(rel_parents):
+                    m = re.match(r"^(?:season|s)[\s._-]*0?(\d{1,2})$", part, re.IGNORECASE)
+                    if m:
+                        season = int(m.group(1))
+                        break
             if season is None and fallback_season is not None:
                 season = fallback_season
 
@@ -50,17 +65,11 @@ class SeasonOrganizer:
                 season_dir = series_dir / f"Season {season}"
                 season_dir.mkdir(exist_ok=True)
                 
-                # Check if we should append quality to filename
-                if quality:
-                    # e.g., video_path.name -> S01E01 - 1080p.mkv
+                # Append quality only when the filename does not already carry one
+                if quality and not extract_quality(video_path.stem):
                     ext = video_path.suffix
                     base = video_path.stem
-                    # if already has quality, we skip? Usually it doesn't if we prompted.
-                    # but if it does, it's fine. We will just append it. To avoid double, we can check.
-                    if f" - {quality}" not in base:
-                        new_name = f"{base} - {quality}{ext}"
-                    else:
-                        new_name = video_path.name
+                    new_name = f"{base} - {quality}{ext}"
                 else:
                     new_name = video_path.name
 
@@ -84,6 +93,104 @@ class SeasonOrganizer:
 
 
 # ── archive helpers ──────────────────────────────────────────────────────────
+
+def _archive_volume_paths(archive_path: Path) -> set[Path]:
+    """Return the archive path plus any sibling split-volume files that belong to it."""
+    archive_path = Path(archive_path)
+    parent = archive_path.parent
+    paths = {archive_path}
+    if not parent.exists():
+        return paths
+    files = [p for p in parent.iterdir() if p.is_file()]
+    name = archive_path.name
+
+    # Numbered volumes: Show.S01.7z.001, Show.S01.zip.001, Show.S01.rar.001
+    m = re.match(r"^(.*)\.(7z|zip|rar)\.(\d{3})$", name, re.IGNORECASE)
+    if m:
+        prefix = f"{m.group(1)}.{m.group(2)}"
+        for p in files:
+            if re.fullmatch(re.escape(prefix) + r"\.\d{3}", p.name, re.IGNORECASE):
+                paths.add(p)
+        return paths
+
+    # New-style RAR volumes: Show.S01.part1.rar, Show.S01.part2.rar ...
+    m = re.match(r"^(.*)\.part\d+\.rar$", name, re.IGNORECASE)
+    if m:
+        base = m.group(1)
+        for p in files:
+            if re.fullmatch(re.escape(base) + r"\.part\d+\.rar", p.name, re.IGNORECASE):
+                paths.add(p)
+        return paths
+
+    # Old-style RAR volumes: Show.S01.rar + Show.S01.r00, .r01 ...
+    m = re.match(r"^(.*)\.r\d{2,3}$", name, re.IGNORECASE)
+    if m:
+        base = m.group(1)
+        for p in files:
+            if re.fullmatch(re.escape(base) + r"\.(?:rar|r\d{2,3})", p.name, re.IGNORECASE):
+                paths.add(p)
+        return paths
+    if re.match(r"^.*\.rar$", name, re.IGNORECASE):
+        base = name[:-4]
+        for p in files:
+            if re.fullmatch(re.escape(base) + r"\.r\d{2,3}", p.name, re.IGNORECASE):
+                paths.add(p)
+        return paths
+
+    # Old-style ZIP volumes: Show.S01.zip + Show.S01.z01, .z02 ...
+    m = re.match(r"^(.*)\.z\d{2,3}$", name, re.IGNORECASE)
+    if m:
+        base = m.group(1)
+        for p in files:
+            if re.fullmatch(re.escape(base) + r"\.(?:zip|z\d{2,3})", p.name, re.IGNORECASE):
+                paths.add(p)
+        return paths
+    if re.match(r"^.*\.zip$", name, re.IGNORECASE):
+        base = name[:-4]
+        for p in files:
+            if re.fullmatch(re.escape(base) + r"\.z\d{2,3}", p.name, re.IGNORECASE):
+                paths.add(p)
+        return paths
+
+    return paths
+
+
+def get_archive_total_size(archive_path: Path) -> int:
+    """Total on-disk size of an archive including all split-volume siblings."""
+    total = 0
+    for p in _archive_volume_paths(archive_path):
+        try:
+            if p.is_file():
+                total += p.stat().st_size
+        except OSError:
+            pass
+    return total
+
+
+def remove_archive_with_volumes(archive_path: Path) -> None:
+    """Delete an archive and all sibling split-volume files belonging to it."""
+    for p in _archive_volume_paths(archive_path):
+        try:
+            p.unlink(missing_ok=True)
+        except Exception as e:
+            logger.warning("Failed to delete archive file %s: %s", p, e)
+
+
+_NESTED_ARCHIVE_SUFFIXES = {".zip", ".rar", ".7z", ".tar", ".gz"}
+
+
+def _is_nested_archive_candidate(p: Path) -> bool:
+    """Identify nested archive files, ignoring non-first split volumes."""
+    lower = p.name.lower()
+    if re.search(r"\.(?:7z|zip|rar)\.\d{3}$", lower):
+        return lower.endswith(".001")
+    m = re.match(r"^(.*)\.part(\d+)\.rar$", lower)
+    if m:
+        return int(m.group(2)) == 1
+    if re.search(r"\.(?:r\d{2,3}|z\d{2,3})$", lower):
+        return False
+    return p.suffix.lower() in _NESTED_ARCHIVE_SUFFIXES
+
 
 async def process_series_archive(
     archive_path: Path,
@@ -126,7 +233,7 @@ async def extract_series_archive_only(archive_path: Path, series_name: str, stat
         extract_dir = series_dir / f"extracted_{uuid.uuid4().hex[:8]}"
         extract_dir.mkdir(exist_ok=True)
 
-    video_exts = [".mkv", ".mp4", ".avi", ".m4v", ".webm", ".ts", ".wmv"]
+    video_exts = {str(ext).lower() for ext in VIDEO_EXTENSIONS}
     if archive_path.suffix.lower() in video_exts:
         await update_status_msg(status_msg, "📦 Moving video file to batch directory...")
         shutil.move(str(archive_path), str(extract_dir / archive_path.name))
@@ -150,25 +257,28 @@ async def extract_series_archive_only(archive_path: Path, series_name: str, stat
     if retcode != 0:
         raise Exception(f"Extraction failed with code {retcode}")
 
-    # Delete the original archive immediately to save space!
-    archive_path.unlink(missing_ok=True)
+    # Delete the original archive (and split volumes) immediately to save space!
+    remove_archive_with_volumes(archive_path)
 
     # Recursive nested extraction
     while True:
-        nested_archives = []
-        for ext in [".zip", ".rar", ".7z", ".tar", ".gz"]:
-            nested_archives.extend(list(extract_dir.rglob(f"*{ext}")))
-            
+        nested_archives = sorted(
+            p for p in extract_dir.rglob("*")
+            if p.is_file() and _is_nested_archive_candidate(p)
+        )
+
         if not nested_archives:
             break
-            
+
         for nested_archive in nested_archives:
+            if not nested_archive.exists():
+                continue
             await update_status_msg(status_msg, f"📦 Extracting nested archive: `{nested_archive.name}`...")
-            
+
             extract_cmd = ["7z", "x", "-bsp1", str(nested_archive), f"-o{nested_archive.parent}", "-y"]
             if password:
                 extract_cmd.append(f"-p{password}")
-                
+
             retcode = await run_process_with_progress(
                 extract_cmd, 
                 status_msg, 
@@ -177,10 +287,10 @@ async def extract_series_archive_only(archive_path: Path, series_name: str, stat
                 title="Extracting Nested",
                 user_id=user_id
             )
-            
-            # Delete nested archive to save space
-            nested_archive.unlink(missing_ok=True)
-            
+
+            # Delete nested archive (and split volumes) to save space
+            remove_archive_with_volumes(nested_archive)
+
             if retcode != 0:
                 raise Exception(f"Nested extraction failed with code {retcode}")
 
@@ -191,9 +301,7 @@ async def process_extracted_videos(extract_dir: Path, status_msg, state, user_id
     import os
     import json
     
-    video_files = []
-    for ext in VIDEO_EXTENSIONS:
-        video_files.extend(extract_dir.rglob(f"*{ext}"))
+    video_files = find_video_files(extract_dir)
         
     for i, filepath in enumerate(video_files, 1):
         duration_secs = 0
@@ -208,29 +316,40 @@ async def process_extracted_videos(extract_dir: Path, status_msg, state, user_id
             
         if state.get("opt_audio") and "selected_tracks" in state:
             selected = state.get("selected_tracks", [])
+            audio_tracks = state.get("audio_tracks", [])
+            keep = state.get("keep_original_audio", True)
             to_convert = []
             for idx in selected:
-                track_info = next((t for t in state.get("audio_tracks", []) if t["audio_index"] == idx), None)
-                if track_info and track_info.get("codec_name") == "aac" and track_info.get("channels") == 2:
+                track_info = next((t for t in audio_tracks if t["audio_index"] == idx), None)
+                if track_info and str(track_info.get("codec_name", "")).lower() == "aac" and track_info.get("channels") == 2:
                     continue
                 to_convert.append(idx)
-                
-            if to_convert:
+            auto_aac = [
+                t.get("audio_index") for t in audio_tracks
+                if str(t.get("codec_name", "")).lower() == "aac" and t.get("channels") == 2
+            ]
+            needs_processing = bool(to_convert) or (not keep and bool(selected or auto_aac))
+
+            if needs_processing:
                 from bot.state import update_status_msg
                 await update_status_msg(status_msg, f"🔄 Converting audio for Episode {i}/{len(video_files)}\n`{filepath.name}`...")
                 temp_path = filepath.with_name(filepath.stem + "_temp" + filepath.suffix)
-                cmd = ["ffmpeg", "-y", "-i", str(filepath), "-map", "0", "-c", "copy"]
-                keep = state.get("keep_original_audio", True)
+                cmd = ["ffmpeg", "-y", "-i", str(filepath)]
                 if keep:
-                    total_audio = len(state.get("audio_tracks", []))
-                    new_idx = total_audio
+                    cmd.extend(["-map", "0", "-c", "copy"])
+                    new_idx = len(audio_tracks)
                     for idx in to_convert:
-                        cmd.extend(["-map", f"0:a:{idx}"])
-                        cmd.extend([f"-c:a:{new_idx}", "aac", "-ac", "2"])
+                        cmd.extend(["-map", f"0:a:{idx}", f"-c:a:{new_idx}", "aac", "-ac", "2"])
                         new_idx += 1
                 else:
+                    cmd.extend(["-map", "0:v?", "-map", "0:s?", "-c:v", "copy", "-c:s", "copy"])
+                    new_idx = 0
+                    for idx in auto_aac:
+                        cmd.extend(["-map", f"0:a:{idx}", f"-c:a:{new_idx}", "copy"])
+                        new_idx += 1
                     for idx in to_convert:
-                        cmd.extend([f"-c:a:{idx}", "aac", "-ac", "2"])
+                        cmd.extend(["-map", f"0:a:{idx}", f"-c:a:{new_idx}", "aac", "-ac", "2"])
+                        new_idx += 1
                 cmd.extend(["-reserve_index_space", "50M", str(temp_path)])
                 retcode = await run_process_with_progress(cmd, status_msg, "ffmpeg", filepath.name, duration_secs=duration_secs, title=f"Converting Audio ({i}/{len(video_files)})", user_id=user_id)
                 if retcode == 0:
@@ -381,7 +500,7 @@ async def prompt_series_download_options(
     from bot.state import task_manager, GlobalTask, GLOBAL_TASKS
     from bot.config import ARCHIVE_EXTRACTION_LIMIT_GB
     
-    size_gb = archive_path.stat().st_size / (1024**3)
+    size_gb = get_archive_total_size(archive_path) / (1024**3)
     is_sequential = size_gb > ARCHIVE_EXTRACTION_LIMIT_GB
 
     # Reuse existing task if we are already inside a tracked process
@@ -461,8 +580,8 @@ async def prompt_series_download_options(
     if is_sequential:
         # Clean up the probe_temp dir since we only needed it to get audio tracks
         try:
-            import shutil
-            shutil.rmtree(extract_dir, ignore_errors=True)
+            probe_root = Path(core_archive).parent / "probe_temp"
+            shutil.rmtree(probe_root, ignore_errors=True)
         except Exception:
             pass
             
@@ -552,8 +671,8 @@ async def peel_onion_archive(archive_path: Path, status_msg, password=None, user
             await update_status_msg(status_msg, f"🧅 **Peeling nested archive:**\n`{Path(target).name}`")
             extracted_path = await extract_single_file(current_archive, target, current_archive.parent, status_msg, title="Peeling Archive", password=password, user_id=user_id)
             
-            # Delete parent to save space!
-            current_archive.unlink(missing_ok=True)
+            # Delete parent (and split volumes) to save space!
+            remove_archive_with_volumes(current_archive)
             current_archive = extracted_path
             # The next loop will check the TOC of this newly extracted archive
         else:
@@ -593,7 +712,7 @@ async def process_archive_sequentially_loop(
     password = state.get("password")
     fallback_season = state.get("season")
     quality = state.get("quality")
-    multipart_urls = state.get("multipart_urls", [])
+    multipart_urls = state.get("multipart_urls") or []
     
     # We will process the core_archive, and then sequentially download and process any multipart_urls.
     archives_to_process = [core_archive]
@@ -639,8 +758,8 @@ async def process_archive_sequentially_loop(
                 # 3. Organize & Upload
                 await organize_and_upload_extracted(temp_extract_dir, series_name, status_msg, user_id=user_id, fallback_season=fallback_season, quality=quality, silent=True)
                 
-            # Clean up the current archive to save space for the next independent archive
-            current_archive.unlink(missing_ok=True)
+            # Clean up the current archive (and any split volumes) to save space for the next independent archive
+            remove_archive_with_volumes(current_archive)
             
         # Manually trigger a single success notification at the very end
         from bot.config import GLOBAL_DASHBOARD_GROUPS

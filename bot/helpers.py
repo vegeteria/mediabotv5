@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 
 import aiohttp
 
-from bot.config import BASE_SERIES, JELLYFIN_API_KEY, logger
+from bot.config import BASE_SERIES, JELLYFIN_API_KEY, VIDEO_EXTENSIONS, logger
 
 
 # ── URL validation ───────────────────────────────────────────────────────────
@@ -381,6 +381,18 @@ def get_file_extension(filepath: Path) -> str:
         except Exception:
             ext = ".mkv"
     return ext
+
+
+def find_video_files(directory: Path) -> list[Path]:
+    """Recursively find video files, matching configured extensions case-insensitively."""
+    directory = Path(directory)
+    if not directory.exists():
+        return []
+    exts = {str(ext).lower() for ext in VIDEO_EXTENSIONS}
+    return sorted(
+        p for p in directory.rglob("*")
+        if p.is_file() and p.suffix.lower() in exts
+    )
 
 
 # ── Fuzzy folder matching ────────────────────────────────────────────────────

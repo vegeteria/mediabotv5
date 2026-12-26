@@ -158,7 +158,6 @@ async def handle_message_input(client: Client, message: Message):
 
     # ── series name ──────────────────────────────────────────────────────
     if user_id in USER_STATES and USER_STATES[user_id].get("step") == "wait_series_name":
-        from bot.helpers import find_fuzzy_series_folder
         from bot.storage_targets import get_user_target
         series_name = message.text.strip()
         series_name = find_fuzzy_series_folder(series_name, target=get_user_target(user_id))
@@ -433,7 +432,6 @@ async def handle_message_input(client: Client, message: Message):
 
     # ── episode manual series name ───────────────────────────────────────
     elif user_id in USER_STATES and USER_STATES[user_id].get("step") == "wait_ep_manual_series":
-        from bot.helpers import find_fuzzy_series_folder
         from bot.storage_targets import get_user_target
         text = message.text.strip()
         text = find_fuzzy_series_folder(text, target=get_user_target(user_id))

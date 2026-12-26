@@ -1093,7 +1093,8 @@ async def handle_callback_query(client: Client, query: CallbackQuery):
             from bot.storage_targets import get_user_target
             if check_season_exists_in_cloud(series_name, season, quality, target=get_user_target(user_id)):
                 await query.edit_message_text(f"❌ Aborted: Season {season} of **{series_name}** already exists in **{quality}** on your server!")
-                filepath.unlink(missing_ok=True)
+                from bot.organizer import remove_archive_with_volumes
+                remove_archive_with_volumes(filepath)
                 return
 
         from bot.organizer import prompt_series_download_options

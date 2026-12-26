@@ -13,7 +13,7 @@ from pyrogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineK
 
 from bot.config import BASE_MOVIES, BASE_SERIES, logger
 from bot.downloader import AsyncDownloader, ProgressTracker
-from bot.helpers import get_file_extension, is_meaningful_movie_name, refresh_jellyfin, parse_episode_filename, find_fuzzy_series_folder, find_fuzzy_season_folder
+from bot.helpers import get_file_extension, is_meaningful_movie_name, refresh_jellyfin, parse_episode_filename, find_fuzzy_series_folder, find_fuzzy_season_folder, find_video_files
 from bot.state import USER_STATES, USER_TASKS, register_user_task
 
 def get_track_keyboard(state):
@@ -53,7 +53,7 @@ def get_track_keyboard(state):
         lang = t.get('tags', {}).get('language', 'und').upper()
         name = f"Track {idx} - {lang} ({codec} {chan_str})"
         
-        is_aac_stereo = codec.lower() == "aac" and channels <= 2
+        is_aac_stereo = codec.lower() == "aac" and channels == 2
         
         if is_aac_stereo:
             mark = "✅ (Already AAC 2.0)"
@@ -496,7 +496,7 @@ async def handle_dd_callback(client: Client, query: CallbackQuery):
                 audio_tracks = state.get("audio_tracks", [])
                 
                 # Identify automatically kept AAC 2.0 tracks
-                auto_aac = [t.get("audio_index") for t in audio_tracks if t.get("codec_name", "").lower() == "aac" and t.get("channels", 2) <= 2]
+                auto_aac = [t.get("audio_index") for t in audio_tracks if t.get("codec_name", "").lower() == "aac" and t.get("channels", 2) == 2]
                 
                 # If nothing was explicitly selected AND we are keeping original audio, we don't need ffmpeg at all
                 if not selected and keep:
@@ -948,13 +948,8 @@ async def handle_direct_link_probe(message, user_id, url, dl_type):
         return
 
 async def prompt_audio_tracks_for_extracted(extract_dir, state, status_msg):
-    from bot.config import VIDEO_EXTENSIONS
-    first_video = None
-    for ext in VIDEO_EXTENSIONS:
-        found = list(extract_dir.rglob(f"*{ext}"))
-        if found:
-            first_video = found[0]
-            break
+    video_files = find_video_files(extract_dir)
+    first_video = video_files[0] if video_files else None
             
     if first_video:
         from bot.state import update_status_msg
