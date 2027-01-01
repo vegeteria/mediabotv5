@@ -120,22 +120,225 @@ async def _refresh_rclone_vfs(target_dir: Optional[str] = None, recursive: str =
         logger.error("Could not reach Rclone RC at %s (%s): %s", rc_url, target.key, e)
         return False, f"Unreachable ({e})"
 
+def _get_jellyfin_connection() -> tuple[str, str]:
+    """Return configured Jellyfin URL and API key."""
+    import os
+    from bot.config import JELLYFIN_URL, JELLYFIN_API_KEY
+
+    jf_url = (JELLYFIN_URL or os.getenv("JELLYFIN_URL", "http://localhost:8096")).rstrip("/")
+    api_key = JELLYFIN_API_KEY or os.getenv("JELLYFIN_API_KEY", "")
+    return jf_url, api_key
+
+
+def _jellyfin_headers(api_key: str) -> dict:
+    return {
+        'Authorization': f'MediaBrowser Token="{api_key}", Client="MediaBot", Device="Script", DeviceId="Bot123", Version="5.1.0"'
+    }
+
+
+def _targeted_jellyfin_scope(target_dir: Optional[str]) -> Optional[str]:
+    """Return the targeted Jellyfin scope ('movies'/'shows') for upload paths."""
+    rel = str(target_dir or "").strip().strip("/")
+    if not rel:
+        return None
+    first = rel.split("/", 1)[0].strip().lower()
+    if first == "movies":
+        return "movies"
+    if first == "series":
+        return "shows"
+    return None
+
+
+def _jellyfin_target_path(target, target_dir: Optional[str]) -> Optional[str]:
+    """Build the absolute mount path as seen by Jellyfin (and MediaBot)."""
+    rel = str(target_dir or "").strip().strip("/")
+    if not rel:
+        return None
+    parts = [p for p in rel.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        return None
+    root = str(target.mount_root()).replace("\\", "/").rstrip("/")
+    if not root:
+        return None
+    return f"{root}/{'/'.join(parts)}"
+
+
+def _path_is_within(path: Optional[str], root: str) -> bool:
+    normalized_path = str(path or "").replace("\\", "/").rstrip("/")
+    normalized_root = str(root or "").replace("\\", "/").rstrip("/")
+    if not normalized_path or not normalized_root:
+        return False
+    return normalized_path == normalized_root or normalized_path.startswith(normalized_root + "/")
+
+
+async def _jellyfin_match_library(session, jf_url: str, headers: dict, abs_path: str, scope: str) -> tuple[Optional[dict], Optional[str]]:
+    expected_type = "movies" if scope == "movies" else "tvshows"
+    async with session.get(f"{jf_url}/Library/VirtualFolders", headers=headers) as resp:
+        if resp.status != 200:
+            err = await resp.text()
+            return None, f"VirtualFolders HTTP {resp.status}: {err[:200]}"
+        libraries = await resp.json()
+
+    matches = []
+    for library in libraries or []:
+        if str(library.get("CollectionType") or "").lower() != expected_type:
+            continue
+        for location in library.get("Locations") or []:
+            location_norm = str(location).replace("\\", "/").rstrip("/")
+            if _path_is_within(abs_path, location_norm):
+                matches.append((len(location_norm), library))
+
+    if not matches:
+        return None, f"path is not inside a Jellyfin {expected_type} library"
+    matches.sort(key=lambda item: item[0], reverse=True)
+    return matches[0][1], None
+
+
+async def _fetch_jellyfin_path_signature(session, jf_url: str, headers: dict, scope: str, abs_path: str) -> Optional[tuple]:
+    """Return a lightweight signature of Jellyfin items under abs_path."""
+    item_types = "Movie" if scope == "movies" else "Series,Season,Episode"
+    params = {
+        "Recursive": "true",
+        "IncludeItemTypes": item_types,
+        "Fields": "Path,DateCreated,MediaSources",
+        "EnableImages": "false",
+        "EnableUserData": "false",
+    }
+    async with session.get(f"{jf_url}/Items", params=params, headers=headers) as resp:
+        if resp.status != 200:
+            return None
+        data = await resp.json()
+
+    rows = []
+    for item in data.get("Items", []) or []:
+        item_path = item.get("Path")
+        if _path_is_within(item_path, abs_path):
+            sources = tuple(sorted(
+                (str(source.get("Path") or ""), str(source.get("Size") or ""))
+                for source in (item.get("MediaSources") or [])
+            ))
+            rows.append((str(item_path), str(item.get("DateCreated") or ""), sources))
+    return tuple(sorted(rows))
+
+
+async def _get_jellyfin_library_monitor_delay(session, jf_url: str, headers: dict, default: float = 60.0) -> float:
+    try:
+        async with session.get(f"{jf_url}/System/Configuration", headers=headers) as resp:
+            if resp.status == 200:
+                data = await resp.json()
+                delay = data.get("LibraryMonitorDelay")
+                if isinstance(delay, (int, float)) and delay >= 0:
+                    return float(delay)
+    except Exception as e:
+        logger.debug("Could not read Jellyfin LibraryMonitorDelay: %s", e)
+    return default
+
+
+async def _trigger_jellyfin_path_scan(
+    scope: str,
+    abs_path: str,
+    status_msg=None,
+    step_prefix: str = "[2/3]",
+    monitor_delay: Optional[float] = None,
+    confirm_timeout: float = 60.0,
+) -> tuple[bool, str]:
+    """Ask Jellyfin to refresh only one Movies/Shows path via Library/Media/Updated.
+
+    Returns (False, reason) if the caller should fall back to the global scan.
+    Jellyfin's FileRefresher debounces Library/Media/Updated requests using
+    LibraryMonitorDelay, then refreshes the nearest existing item.
+    """
+    import time
+
+    jf_url, api_key = _get_jellyfin_connection()
+    if not api_key:
+        logger.warning("JELLYFIN_API_KEY is not configured; cannot send targeted Jellyfin scan.")
+        return False, "API key not set"
+
+    if not Path(abs_path).exists():
+        logger.warning("Targeted Jellyfin path is not visible on mount: %s", abs_path)
+        return False, "Targeted path not visible"
+
+    headers = _jellyfin_headers(api_key)
+    timeout = aiohttp.ClientTimeout(total=15)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            library, lib_err = await _jellyfin_match_library(session, jf_url, headers, abs_path, scope)
+            if not library:
+                logger.info("Skipping targeted Jellyfin refresh for %s: %s", abs_path, lib_err)
+                return False, lib_err or "No matching Jellyfin library"
+
+            baseline = None
+            try:
+                baseline = await _fetch_jellyfin_path_signature(session, jf_url, headers, scope, abs_path)
+            except Exception as e:
+                logger.debug("Could not snapshot Jellyfin items before targeted refresh for %s: %s", abs_path, e)
+
+            if monitor_delay is None:
+                monitor_delay = await _get_jellyfin_library_monitor_delay(session, jf_url, headers)
+
+            payload = {
+                "Updates": [
+                    {"Path": abs_path, "UpdateType": "Created"}
+                ]
+            }
+            logger.info("Sending targeted Jellyfin path update (%s): %s", scope, abs_path)
+            async with session.post(f"{jf_url}/Library/Media/Updated", headers=headers, json=payload) as response:
+                if response.status not in (200, 204):
+                    err = await response.text()
+                    logger.warning(
+                        "Jellyfin /Library/Media/Updated returned HTTP %s for %s: %s",
+                        response.status, abs_path, err[:500],
+                    )
+                    return False, f"HTTP {response.status}"
+
+            wait_seconds = max(0.0, min(float(monitor_delay), 300.0)) + 1.0
+            logger.info(
+                "Jellyfin targeted path update queued for %s; waiting %.0fs monitor delay before confirming refresh.",
+                abs_path, wait_seconds,
+            )
+            await asyncio.sleep(wait_seconds)
+
+            if baseline is None:
+                return True, "Scan requested"
+
+            deadline = time.monotonic() + max(0.0, float(confirm_timeout))
+            while True:
+                try:
+                    current = await _fetch_jellyfin_path_signature(session, jf_url, headers, scope, abs_path)
+                except Exception as e:
+                    logger.debug("Could not poll Jellyfin targeted refresh for %s: %s", abs_path, e)
+                    current = None
+
+                if current is not None and current != baseline:
+                    logger.info("Jellyfin targeted refresh confirmed for %s (%s).", scope, abs_path)
+                    return True, "Scan completed"
+
+                if time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(2)
+
+            logger.info(
+                "Jellyfin targeted refresh requested for %s (%s); no item change seen within %.0fs confirmation window.",
+                scope, abs_path, confirm_timeout,
+            )
+            return True, "Scan requested"
+    except Exception as e:
+        logger.error("Targeted Jellyfin refresh failed for %s: %s", abs_path, e)
+        return False, str(e)
+
+
 async def _trigger_jellyfin_scan(status_msg=None, step_prefix: str = "[2/3]") -> tuple[bool, str]:
     """Triggers Jellyfin library scan and actively monitors ScheduledTasks until completed."""
     import time
-    from bot.config import JELLYFIN_URL, JELLYFIN_API_KEY
-    import os
 
-    jf_url = JELLYFIN_URL or os.getenv("JELLYFIN_URL", "http://localhost:8096").rstrip("/")
-    api_key = JELLYFIN_API_KEY or os.getenv("JELLYFIN_API_KEY", "")
+    jf_url, api_key = _get_jellyfin_connection()
 
     if not api_key:
         logger.warning("JELLYFIN_API_KEY is not configured; skipping Jellyfin library scan.")
         return False, "API key not set"
 
-    headers = {
-        'Authorization': f'MediaBrowser Token="{api_key}", Client="MediaBot", Device="Script", DeviceId="Bot123", Version="5.1.0"'
-    }
+    headers = _jellyfin_headers(api_key)
 
     initial_start = ""
     already_running = False
@@ -261,7 +464,8 @@ async def refresh_jellyfin(
 
     start_time = time.time()
     is_manual = (target_dir is None)
-    target_str = str(target_dir).lower() if target_dir else ""
+    rel_target_dir = str(target_dir).strip().strip("/") if target_dir else ""
+    target_str = rel_target_dir.lower()
     is_tv_or_global = is_manual or target_str.startswith("series") or ("series" in target_str)
     total_steps = 3 if is_tv_or_global else 2
 
@@ -273,6 +477,17 @@ async def refresh_jellyfin(
         targets_to_refresh = [get_user_target(user_id)]
     else:
         targets_to_refresh = [get_default_target()]
+
+    targeted_scope = None
+    targeted_path = None
+    if not is_manual and scan and len(targets_to_refresh) == 1:
+        scope = _targeted_jellyfin_scope(rel_target_dir)
+        if scope:
+            candidate_path = _jellyfin_target_path(targets_to_refresh[0], rel_target_dir)
+            if candidate_path:
+                targeted_scope = scope
+                targeted_path = candidate_path
+    is_targeted = targeted_scope is not None and targeted_path is not None
 
     # 1. Determine status message handling
     status_msg = None
@@ -306,7 +521,29 @@ async def refresh_jellyfin(
 
     # 3. Step 2 & Step 3: Jellyfin Library Scan & TV Auto-Merger under concurrency lock
     if status_msg:
-        await _safe_edit(status_msg, f"⏳ **[2/{total_steps}] Scanning Jellyfin media library...**")
+        if is_targeted:
+            scope_label = "Movies" if targeted_scope == "movies" else "Shows"
+            await _safe_edit(status_msg, f"⏳ **[2/{total_steps}] Scanning Jellyfin {scope_label} (targeted)...**")
+        else:
+            await _safe_edit(status_msg, f"⏳ **[2/{total_steps}] Scanning Jellyfin media library...**")
+
+    async def _finalize_status(jf_ok, jf_info, merger_summary):
+        elapsed = round(time.time() - start_time, 1)
+        lines = [
+            "✅ **Media library refreshed & synced!**",
+            f"⏱️ Completed in **{elapsed}s**"
+        ]
+        for label, info in rc_failures:
+            lines.append(f"⚠️ **Rclone VFS ({label}):** {info}")
+        if not jf_ok:
+            lines.append(f"⚠️ **Jellyfin:** {jf_info}")
+        elif is_targeted and jf_info == "Scan requested":
+            lines.append("ℹ️ **Jellyfin:** Targeted scan requested")
+        if merger_summary:
+            lines.append(f"🔄 **TV Auto-Merger:** {merger_summary}")
+
+        if status_msg:
+            await _safe_edit(status_msg, "\n".join(lines))
 
     async def _finish_scan():
         global _last_scan_end_time
@@ -335,23 +572,59 @@ async def refresh_jellyfin(
             logger.exception("Background Jellyfin scan failed: %s", e)
             jf_ok, jf_info = False, str(e)
 
-        elapsed = round(time.time() - start_time, 1)
-        lines = [
-            "✅ **Media library refreshed & synced!**",
-            f"⏱️ Completed in **{elapsed}s**"
-        ]
-        for label, info in rc_failures:
-            lines.append(f"⚠️ **Rclone VFS ({label}):** {info}")
-        if not jf_ok:
-            lines.append(f"⚠️ **Jellyfin:** {jf_info}")
-        if merger_summary:
-            lines.append(f"🔄 **TV Auto-Merger:** {merger_summary}")
+        await _finalize_status(jf_ok, jf_info, merger_summary)
 
-        if status_msg:
-            await _safe_edit(status_msg, "\n".join(lines))
+    async def _finish_targeted_scan():
+        global _last_scan_end_time
+        jf_ok, jf_info = True, "Scan skipped"
+        merger_summary = None
+        try:
+            jf_ok, jf_info = await _trigger_jellyfin_path_scan(
+                scope=targeted_scope,
+                abs_path=targeted_path,
+                status_msg=status_msg,
+                step_prefix=f"[{2}/{total_steps}]",
+            )
+            if not jf_ok:
+                logger.warning(
+                    "Targeted Jellyfin %s refresh failed (%s); falling back to global library scan.",
+                    targeted_scope, jf_info,
+                )
+                if status_msg:
+                    await _safe_edit(status_msg, f"⏳ **[{2}/{total_steps}] Scanning Jellyfin media library...**")
+                async with _refresh_lock:
+                    jf_ok, jf_info = await _trigger_jellyfin_scan(
+                        status_msg=status_msg, step_prefix=f"[{2}/{total_steps}]"
+                    )
+                    _last_scan_end_time = time.time()
+
+                    if is_tv_or_global:
+                        if status_msg:
+                            await _safe_edit(status_msg, f"⏳ **[{3}/{total_steps}] Grouping duplicate TV episodes...**")
+                        merger_ok, merger_summary = await _run_tv_auto_merger()
+                    else:
+                        merger_summary = None
+            elif is_tv_or_global:
+                if status_msg:
+                    await _safe_edit(status_msg, f"⏳ **[{3}/{total_steps}] Grouping duplicate TV episodes...**")
+                async with _refresh_lock:
+                    merger_ok, merger_summary = await _run_tv_auto_merger()
+        except Exception as e:
+            logger.exception("Background targeted Jellyfin scan failed: %s", e)
+            jf_ok, jf_info = False, str(e)
+
+        await _finalize_status(jf_ok, jf_info, merger_summary)
 
     if is_manual:
         await _finish_scan()
+    elif is_targeted:
+        task = asyncio.create_task(_finish_targeted_scan())
+        _background_scan_tasks.add(task)
+        task.add_done_callback(_background_scan_tasks.discard)
+        logger.info(
+            "Scheduled targeted Jellyfin %s scan in background for %s; upload task can finish now.",
+            targeted_scope, targeted_path,
+        )
     else:
         task = asyncio.create_task(_finish_scan())
         _background_scan_tasks.add(task)
