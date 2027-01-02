@@ -31,8 +31,43 @@ HEADERS = {
     'Content-Type': 'application/json'
 }
 
+_USER_ID = None
+
+
+def get_user_id():
+    """Return an admin user id so Jellyfin 12+ /Items queries return proper items.
+
+    Without userId, Jellyfin 12 may substitute BoxSet collections for items
+    that belong to those collections (e.g. series added to collections).
+    """
+    global _USER_ID
+    if _USER_ID:
+        return _USER_ID
+    try:
+        req = urllib.request.Request(f"{JELLYFIN_URL}/Users", headers=HEADERS)
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            users = json.loads(resp.read().decode('utf-8'))
+        for user in users or []:
+            if (user.get('Policy') or {}).get('IsAdministrator'):
+                _USER_ID = user.get('Id')
+                break
+        if not _USER_ID and users:
+            _USER_ID = users[0].get('Id')
+    except Exception as e:
+        print(f"Warning: could not resolve Jellyfin user id: {e}")
+    return _USER_ID
+
+
+def _same_id(a, b):
+    return str(a or '').replace('-', '').lower() == str(b or '').replace('-', '').lower()
+
+
 def _get_items(params):
     try:
+        params = dict(params)
+        user_id = get_user_id()
+        if user_id:
+            params['userId'] = user_id
         query = urllib.parse.urlencode(params)
         url = f"{JELLYFIN_URL}/Items?{query}"
         req = urllib.request.Request(url, headers=HEADERS)
@@ -44,19 +79,24 @@ def _get_items(params):
         return []
 
 def get_all_series():
-    return _get_items({
+    items = _get_items({
         'Recursive': 'true',
         'IncludeItemTypes': 'Series',
-        'Fields': 'Id,Name'
+        'Fields': 'Id,Name,Type'
     })
+    return [item for item in items if item.get('Type') == 'Series']
 
 def get_episodes(series_id):
-    return _get_items({
+    items = _get_items({
         'Recursive': 'true',
         'ParentId': series_id,
         'IncludeItemTypes': 'Episode',
-        'Fields': 'ParentIndexNumber,IndexNumber,Path,Name,MediaSources'
+        'Fields': 'ParentIndexNumber,IndexNumber,Path,Name,MediaSources,SeriesId'
     })
+    return [
+        item for item in items
+        if not item.get('SeriesId') or _same_id(item.get('SeriesId'), series_id)
+    ]
 
 def get_all_movies():
     return _get_items({

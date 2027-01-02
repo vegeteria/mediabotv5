@@ -136,6 +136,28 @@ def _jellyfin_headers(api_key: str) -> dict:
     }
 
 
+async def _get_jellyfin_user_id(session, jf_url: str, headers: dict) -> Optional[str]:
+    """Return an admin user id for Jellyfin 12+ /Items queries.
+
+    Jellyfin 12 can return BoxSet collections in place of items that belong to
+    collections when /Items is queried without a userId. Passing a user keeps
+    path signatures accurate for movies/series inside collections.
+    """
+    try:
+        async with session.get(f"{jf_url}/Users", headers=headers) as resp:
+            if resp.status != 200:
+                return None
+            users = await resp.json()
+        for user in users or []:
+            if (user.get("Policy") or {}).get("IsAdministrator"):
+                return user.get("Id")
+        if users:
+            return users[0].get("Id")
+    except Exception as e:
+        logger.debug("Could not resolve Jellyfin user id: %s", e)
+    return None
+
+
 def _targeted_jellyfin_scope(target_dir: Optional[str]) -> Optional[str]:
     """Return the targeted Jellyfin scope ('movies'/'shows') for upload paths."""
     rel = str(target_dir or "").strip().strip("/")
@@ -194,7 +216,7 @@ async def _jellyfin_match_library(session, jf_url: str, headers: dict, abs_path:
     return matches[0][1], None
 
 
-async def _fetch_jellyfin_path_signature(session, jf_url: str, headers: dict, scope: str, abs_path: str) -> Optional[tuple]:
+async def _fetch_jellyfin_path_signature(session, jf_url: str, headers: dict, scope: str, abs_path: str, user_id: Optional[str] = None) -> Optional[tuple]:
     """Return a lightweight signature of Jellyfin items under abs_path."""
     item_types = "Movie" if scope == "movies" else "Series,Season,Episode"
     params = {
@@ -204,6 +226,8 @@ async def _fetch_jellyfin_path_signature(session, jf_url: str, headers: dict, sc
         "EnableImages": "false",
         "EnableUserData": "false",
     }
+    if user_id:
+        params["userId"] = user_id
     async with session.get(f"{jf_url}/Items", params=params, headers=headers) as resp:
         if resp.status != 200:
             return None
@@ -268,9 +292,10 @@ async def _trigger_jellyfin_path_scan(
                 logger.info("Skipping targeted Jellyfin refresh for %s: %s", abs_path, lib_err)
                 return False, lib_err or "No matching Jellyfin library"
 
+            user_id = await _get_jellyfin_user_id(session, jf_url, headers)
             baseline = None
             try:
-                baseline = await _fetch_jellyfin_path_signature(session, jf_url, headers, scope, abs_path)
+                baseline = await _fetch_jellyfin_path_signature(session, jf_url, headers, scope, abs_path, user_id=user_id)
             except Exception as e:
                 logger.debug("Could not snapshot Jellyfin items before targeted refresh for %s: %s", abs_path, e)
 
@@ -305,7 +330,7 @@ async def _trigger_jellyfin_path_scan(
             deadline = time.monotonic() + max(0.0, float(confirm_timeout))
             while True:
                 try:
-                    current = await _fetch_jellyfin_path_signature(session, jf_url, headers, scope, abs_path)
+                    current = await _fetch_jellyfin_path_signature(session, jf_url, headers, scope, abs_path, user_id=user_id)
                 except Exception as e:
                     logger.debug("Could not poll Jellyfin targeted refresh for %s: %s", abs_path, e)
                     current = None
